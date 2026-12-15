@@ -1,7 +1,8 @@
-"""太陽系重心補正（P5）。λ_bary = λ_obs (1 + v_bc / c)。"""
+"""太陽系重心補正（P5）。λ_bary = λ_obs (1 + v_bc / c)。v_bc は露光中央の時刻で計算する。"""
 import re
 
 import astropy.units as u
+import numpy as np
 from astropy.coordinates import EarthLocation, SkyCoord
 from astropy.time import Time
 
@@ -18,5 +19,7 @@ def parse_radec(ra, dec):
 
 
 def v_bc_kms(coord, t_mid_isot, loc):
-    t = Time(t_mid_isot, scale='utc')
-    return float(coord.radial_velocity_correction('barycentric', obstime=t, location=loc).to_value(u.km / u.s))
+    """t_mid_isot は 1 つでも配列でもよい（配列なら一度に計算する）。"""
+    t = Time(np.atleast_1d(t_mid_isot), scale='utc')
+    v = coord.radial_velocity_correction('barycentric', obstime=t, location=loc).to_value(u.km / u.s)
+    return v if np.ndim(t_mid_isot) else float(v[0])
