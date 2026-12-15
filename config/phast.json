@@ -1,0 +1,74 @@
+{
+  "_comment": "PHAST（LHIRES III + ATIK 460EX）高分散分光パイプラインの設定。値の出典は各 *_source に書く。",
+  "data_root": "../data",
+  "products_root": "../products",
+
+  "site": {
+    "name": "中央大学 後楽園キャンパス屋上（PHAST）",
+    "lat_deg": 35.7076, "lon_deg": 139.7516, "height_m": 40.0,
+    "source": "地図から読んだ概略値（2026-12 Claude）。重心補正への影響は 0.01 km/s 未満"
+  },
+
+  "time": {
+    "_comment": "P4: C# 取得ソフトはヘッダ 1 行目のコメントにファイルを書いた時刻（JST）を残す。これを露光終了とする。ヘッダ JD は 2022-09 の夜で約 31 日ずれるので使わない",
+    "write_time_utc_offset_h": 9.0
+  },
+
+  "ne_lines": {
+    "_comment": "Ne の比較線（空気中の波長）。ノートブック anaphast_20230724_impeg.ipynb の wave() に書かれていた値。NIST ASD との照合は未実施",
+    "lambda_A": [6506.528, 6532.882, 6538.112, 6598.953, 6604.853],
+    "strong": [true, true, false, true, false],
+    "ref_pix": [294.2, 730.4, 822.5, 1847.1, 1948.2],
+    "ref_pix_source": "2022-09〜2023-07 の 4 夜、線ありの比較光 97 枚の中央値（review_202612/csv/comp_lines.csv）",
+    "source": "ノートブックの記載値（出典の記載なし）"
+  },
+
+  "wavecal": {
+    "_comment": "P1〜P3。x は列番号 − x0。λ(x) = c0 + c1 x + c2 x^2",
+    "x0": 1200,
+    "poly_deg": 2,
+    "default_c2": -7.984e-07,
+    "default_c2_source": "4 夜の比較光 97 枚で強い 3 本に 2 次式を当てた曲率の中央値（ばらつき 6.7e-08、review_202612）",
+    "fit_halfwidth_pix": 10,
+    "search_halfwidth_pix": 14,
+    "max_global_lag_pix": 120,
+    "min_snr_gate": 8.0,
+    "min_snr_gate_comment": "比較光の線の有無の判定: 最も強い Ne 6506.5 Å 線の S/N（review_202612 図 7 の境界）",
+    "min_snr_strong": 3.0,
+    "min_snr_weak": 3.0,
+    "max_pixerr": 1.0,
+    "max_resid_A": 0.08,
+    "comp_extract_halfrows": 10,
+    "max_comp_gap_h": 1.5
+  },
+
+  "extract": {
+    "_comment": "ノートブック onedim と同じ幅（星 ±3σ、空 ±5〜8σ）",
+    "src_nsig": 3.0, "sky_nsig_in": 5.0, "sky_nsig_out": 8.0,
+    "trace_search_rows": [900, 1500],
+    "trace_block_cols": 200,
+    "cosmic_clip_nsig": 8.0,
+    "dark_max_dtemp": 2.0,
+    "dark_max_dtemp_comment": "科学フレームとの CCD 温度の差がこれを超えるダークは引かない"
+  },
+
+  "grid": {
+    "_comment": "太陽系重心系の共通波長格子（Å）",
+    "lambda_min": 6492.0, "lambda_max": 6648.0, "step_native": 0.06, "step_bin": 0.5
+  },
+
+  "halpha": {
+    "lambda_A": 6562.80,
+    "source": "Hα の空気中の波長（標準値）",
+    "window_A": 3.0,
+    "cont_A": [[6545.0, 6553.0], [6572.0, 6580.0]]
+  },
+
+  "nights": {
+    "20220903":       {"object": "II Peg",  "prefix": "iipeg"},
+    "20220927":       {"object": "HR 1099", "prefix": "hr1099"},
+    "20221103":       {"object": "EQ Peg",  "prefix": "eqpeg"},
+    "20230121_arpsc": {"object": "AR Psc",  "prefix": "arpsc"},
+    "20230724_IMPeg": {"object": "IM Peg",  "prefix": "impeg"}
+  }
+}
