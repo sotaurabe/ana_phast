@@ -35,7 +35,7 @@ SCAT の分光解析（`ana_scat_improve`）と同じ呼び方にそろえる。
 | M5 | 最適抽出（Horne 1986）。分散は空の実測のばらつき＋星の光子雑音（ゲインは実測 0.252 e⁻/ADU）。EW の誤差に連続光の誤差も入れる | `extract`、`halpha`、`tools/measure_detector.py` |
 | M6 | フレームの種類はファイル名で決め、ヘッダの OBJECT・JD は使わない。ずれは記録する（比較光の OBJECT には `DARK`・`altair`・`arlac` などが入っている） | `inventory` |
 | L1 | 画像は float32 で 1 回だけ読み、比較光の測定は覚えておき、夜ごとに並列。工程ごとの時間を記録 | `pipeline.Timer` |
-| L2 | 夜の和（観測系）を大気の H₂O 線（ESO SkyCalc）と比べ、波長のゼロ点のずれ δ を測る | `telluric` |
+| L2 | 夜の和（観測系）を大気の H₂O 線（ESO SkyCalc）と比べ、波長のゼロ点のずれ δ を測る。検出でき（Δχ² ≥ 25）誤差が 2 km/s 以下の夜は、夜の全フレームの波長を δ だけ戻す（SCAT の大気の吸収帯による補正と同じ考え方）。1 枚ごとの δ は夜の中で誤差以上に動かない（`tools/check_telluric_frames.py`）ので、夜の和の δ 1 つで補正する | `telluric`、`pipeline` |
 | L3 | 強度較正は **未対応**。既存の 5 夜に標準星のフレームが無い（天体フレームは目的星だけ）。標準星を同じ夜に撮る観測手順が先に要る | — |
 
 ## 使い方
@@ -46,6 +46,7 @@ python tools/measure_detector.py              # ゲインと読み出し雑音�
 python run_phast.py --workers 4               # config/phast.json の全夜
 python run_phast.py 20221103                  # 1 夜だけ
 python tools/compare_notebook.py              # 改善前（ノートブックの手順）との波長の差
+python tools/check_telluric_frames.py         # 大気線のずれを 1 枚ごとにも測り、夜の値と比べる
 python tools/make_qa.py                       # 確認用の図（products/figs/）
 ```
 
@@ -60,9 +61,9 @@ python tools/make_qa.py                       # 確認用の図（products/figs/
 | `calib.json` | 使ったダーク・フラット（借りた夜・日数・温度差）と、引かなかった理由 |
 | `comps.csv` | 比較光ごとの Ne 線の中心・S/N・FWHM、波長解の係数、使える／使えない とその理由 |
 | `object_frames.csv` | 天体フレームごとの露光中央時刻、波長の決め方、v_bc、S/N（最適抽出・ボックス）、Hα の EW と重心速度 |
-| `spectra/<天体フレーム>.csv` | 列番号, λ_obs, λ_bary, flux, err（最適抽出）, flux_box, err_box（ADU） |
+| `spectra/<天体フレーム>.csv` | 列番号, λ_obs, λ_bary（どちらも大気線のゼロ点補正の後）, flux, err（最適抽出）, flux_box, err_box（ADU） |
 | `stack_bary.csv` / `stack_obs.csv` | 夜の和（重心系・観測系、0.06 Å 格子） |
-| `night_summary.json` | 分解能（M2）、大気線によるゼロ点の確認（L2）、工程ごとの処理時間（L1） |
+| `night_summary.json` | 分解能（M2）、大気線によるゼロ点のずれと補正量（`telluric.correction_kms`、L2）、工程ごとの処理時間（L1） |
 | `telluric_chi2.csv` / `telluric_fit.csv` | 大気線の当てはめの χ²(δ) と、規格化した夜の和とモデル |
 | `wave_median.json` | 夜の波長解の中央値（比較光が全く使えない夜が借りる最後の手段） |
 

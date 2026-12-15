@@ -3,12 +3,12 @@
   inventory.csv       夜の全 fits の台帳（種類・露光時間・CCD 温度・露光中央の時刻・ヘッダの誤り）
   calib.json          使ったダーク・フラット（借りた夜・温度差・日数）と、使わなかった理由
   comps.csv           比較光ごと: 線の中心・S/N・FWHM、波長解の係数、使える / 使えない とその理由
-  object_frames.csv   天体フレームごと: 時刻、波長の決め方、v_bc、S/N、Hα の EW と重心速度
-  spectra/<天体フレーム>.csv   列番号, λ_obs, λ_bary, flux, err（最適抽出）, flux_box, err_box
+  object_frames.csv   天体フレームごと: 時刻、波長の決め方、ゼロ点の補正、v_bc、S/N、Hα の EW と重心速度
+  spectra/<天体フレーム>.csv   列番号, λ_obs, λ_bary（どちらも大気線のゼロ点補正の後）, flux, err（最適抽出）, flux_box, err_box
   stack_bary.csv      太陽系重心系の共通格子に載せて足したスペクトル
   stack_obs.csv       観測系の共通格子に載せて足したスペクトル（テルル線の確認用）
-  night_summary.json  分解能（M2）・テルル線によるゼロ点の確認（L2）・工程ごとの処理時間（L1）
-  telluric_chi2.csv / telluric_fit.csv   テルル線の当てはめの χ²(δ) と、規格化した夜の和とモデル
+  night_summary.json  分解能（M2）・テルル線によるゼロ点の測定と補正（L2）・工程ごとの処理時間（L1）
+  telluric_chi2.csv / telluric_fit.csv   テルル線の当てはめの χ²(δ) と、規格化した夜の和とモデル（補正の前の波長）
   wave_median.json    夜の波長解の中央値（比較光が 1 枚も使えない夜が最後の手段として借りる）
 """
 import json
@@ -121,6 +121,17 @@ def wavelength_for_frame(comps, good, mjd, y_center, cfg, borrow):
     return None, dict(status='使える比較光なし')
 
 
+def stack(grid, items, name):
+    """(波長, Spectrum1D) の組を共通の格子に載せて足す。誤差は二乗和。"""
+    f = np.zeros_like(grid); v = np.zeros_like(grid); n = np.zeros_like(grid)
+    for lam, sp in items:
+        fi = np.interp(grid, lam, sp.flux, left=np.nan, right=np.nan)
+        ei = np.interp(grid, lam, sp.err, left=np.nan, right=np.nan)
+        ok = np.isfinite(fi) & np.isfinite(ei)
+        f[ok] += fi[ok]; v[ok] += ei[ok] ** 2; n[ok] += 1
+    return pd.DataFrame({f'lambda_{name}_A': grid, 'flux_adu': f, 'err_adu': np.sqrt(v), 'n_frames': n})
+
+
 def run_night(night, cfg, lib, borrow=None, log=print):
     ncfg = cfg.nights[night]
     out = cfg.products_root / night
@@ -188,33 +199,12 @@ def run_night(night, cfg, lib, borrow=None, log=print):
         with timer('重心補正'):
             co = bary.parse_radec(r.ra_header, r.dec_header)
             vbc = bary.v_bc_kms(co, r.t_mid_utc, loc)
-        lam_b = lam * (1 + vbc / C_KMS)
         core = slice(*cfg.extract['snr_cols'])
         rec.update(status='ok', v_bc_kms=vbc, ra_deg=co.ra.deg, dec_deg=co.dec.deg,
                    snr_pix=float(np.nanmedian(sp.flux[core] / sp.err[core])),
-                   snr_pix_box=float(np.nanmedian(sp.flux_box[core] / sp.err_box[core])),
-                   **halpha.measure(lam_b, sp.flux, sp.err, cfg.halpha))
-        pd.DataFrame(dict(pix=x, lambda_obs_A=lam, lambda_bary_A=lam_b, flux_adu=sp.flux, err_adu=sp.err,
-                          flux_box_adu=sp.flux_box, err_box_adu=sp.err_box)).to_csv(
-            out / 'spectra' / f'{r.file.rsplit(".", 1)[0]}.csv', index=False, float_format='%.5f')
-        spectra.append((lam, lam_b, sp))
+                   snr_pix_box=float(np.nanmedian(sp.flux_box[core] / sp.err_box[core])))
+        spectra.append((r.file, lam, vbc, sp, rec))
         rows.append(rec)
-    ftab = pd.DataFrame(rows)
-    ftab.to_csv(out / 'object_frames.csv', index=False)
-
-    # 夜の足し合わせ（重心系・観測系）
-    g = cfg.grid
-    grid = np.arange(g['lambda_min'], g['lambda_max'] + 1e-9, g['step_A'])
-    stacks = {}
-    for name, idx in (('bary', 1), ('obs', 0)):
-        f = np.zeros_like(grid); v = np.zeros_like(grid); n = np.zeros_like(grid)
-        for s in spectra:
-            fi = np.interp(grid, s[idx], s[2].flux, left=np.nan, right=np.nan)
-            ei = np.interp(grid, s[idx], s[2].err, left=np.nan, right=np.nan)
-            ok = np.isfinite(fi) & np.isfinite(ei)
-            f[ok] += fi[ok]; v[ok] += ei[ok] ** 2; n[ok] += 1
-        stacks[name] = pd.DataFrame({f'lambda_{name}_A': grid, 'flux_adu': f, 'err_adu': np.sqrt(v), 'n_frames': n})
-        stacks[name].to_csv(out / f'stack_{name}.csv', index=False, float_format='%.5f')
 
     # 分解能（M2）: 使える比較光の強い 3 本の FWHM の中央値
     fw = good[[c for c in good.columns if c.startswith('fwhm_kms_') and c[-4:] in ('6507', '6533', '6599')]] \
@@ -225,18 +215,44 @@ def run_night(night, cfg, lib, borrow=None, log=print):
                    resolution=dict(fwhm_kms=fwhm, R=C_KMS / fwhm, n_lines=int(np.isfinite(fw.values).sum()) if fw.size else 0,
                                    source='この夜の使える比較光の Ne 3 本の FWHM の中央値' if fw.size else '既定値（比較光なし）'))
 
-    # テルル線によるゼロ点の確認（L2）。検出できたか（Δχ²）を記録し、検出したときだけ δ を採る
-    st = stacks['obs']
+    # テルル線によるゼロ点（L2）。比較光で決めた波長の夜の和（観測系）で δ を測り、検出できて誤差が小さければ
+    # 夜の全フレームの波長を δ だけ戻す（SCAT の大気の吸収帯による補正と同じ考え方。1 枚では暗い星で測れないので夜ごと）
     tcfg = cfg.telluric
-    summary['telluric'] = dict(stack_snr_per_pix=float(np.nanmedian((st.flux_adu / st.err_adu)[st.n_frames > 0])))
+    grid = np.arange(cfg.grid['lambda_min'], cfg.grid['lambda_max'] + 1e-9, cfg.grid['step_A'])
+    st = stack(grid, [(lam, sp) for _, lam, _, sp, _ in spectra], 'obs')
+    summary['telluric'] = dict(stack_snr_per_pix=float(np.nanmedian((st.flux_adu / st.err_adu)[st.n_frames > 0])),
+                               detected=False, applied=False, correction_kms=0.0)
     if spectra:
         with timer('テルル線'):
             res, curve, fit_tab = telluric.check_zero_point(st.lambda_obs_A.values, st.flux_adu.values, st.err_adu.values,
-                                                  fwhm, tcfg, cfg.halpha['lambda_A'])
+                                                            fwhm, tcfg, cfg.halpha['lambda_A'])
         res['detected'] = bool(res['dchi2_detect'] >= tcfg['min_dchi2_detect'] and not res['at_grid_edge'])
+        res['applied'] = bool(tcfg['apply'] and res['detected'] and res['delta_err_kms'] <= tcfg['apply_max_err_kms'])
+        res['correction_kms'] = -res['delta_kms'] if res['applied'] else 0.0
         summary['telluric'].update(res)
         curve.to_csv(out / 'telluric_chi2.csv', index=False)
         fit_tab[fit_tab.used].drop(columns='used').to_csv(out / 'telluric_fit.csv', index=False, float_format='%.5f')
+    t = summary['telluric']
+    zsrc = ('大気の H₂O 線（夜の和）' if t['applied'] else
+            '補正なし（' + ('δ の誤差が大きい' if t['detected'] else '大気線が検出できない') + '）')
+    k = 1 + t['correction_kms'] / C_KMS
+
+    # 補正した波長で、重心系・Hα・スペクトルの書き出し・夜の和
+    with timer('重心補正'):
+        final = []
+        for file, lam, vbc, sp, rec in spectra:
+            lam_o = lam * k
+            lam_b = lam_o * (1 + vbc / C_KMS)
+            rec.update(wave_zero_kms=t['correction_kms'], wave_zero_source=zsrc,
+                       **halpha.measure(lam_b, sp.flux, sp.err, cfg.halpha))
+            pd.DataFrame(dict(pix=x, lambda_obs_A=lam_o, lambda_bary_A=lam_b, flux_adu=sp.flux, err_adu=sp.err,
+                              flux_box_adu=sp.flux_box, err_box_adu=sp.err_box)).to_csv(
+                out / 'spectra' / f'{file.rsplit(".", 1)[0]}.csv', index=False, float_format='%.5f')
+            final.append((lam_o, lam_b, sp))
+        stack(grid, [(lo, sp) for lo, _, sp in final], 'obs').to_csv(out / 'stack_obs.csv', index=False, float_format='%.5f')
+        stack(grid, [(lb, sp) for _, lb, sp in final], 'bary').to_csv(out / 'stack_bary.csv', index=False, float_format='%.5f')
+    ftab = pd.DataFrame(rows)
+    ftab.to_csv(out / 'object_frames.csv', index=False)
     summary['timing_s'] = {k: round(v, 3) for k, v in timer.sec.items()}
     _write_json(out / 'night_summary.json', summary)
     log(f'[{night}] 天体フレーム ok {len(spectra)} / {len(objs)} 枚、{sum(timer.sec.values()):.1f} s')

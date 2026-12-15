@@ -75,7 +75,7 @@ def fig_flow():
         ('波長解', 'wavecal.solve', '2 次式 λ = c0 + c1 (x − x0) + c2 (x − x0)²。\n弱い線が使えないときは曲率 c2 を固定', 'P1'),
         ('天体フレームの波長', 'pipeline.wavelength_for_frame', '前後の使える比較光を星の行で測り直し時刻で内挿。\n無い夜はその夜の比較光を全部足して測る', 'P3'),
         ('重心補正', 'bary.v_bc_kms', '露光中央の時刻で v_bc を計算し λ (1 + v_bc / c)', 'P5'),
-        ('ゼロ点の確認', 'telluric.check_zero_point', '夜の和（観測系）を大気の H₂O 線と比べ、\n波長のずれ δ を測る', 'L2'),
+        ('ゼロ点の補正', 'telluric.check_zero_point', '夜の和（観測系）を大気の H₂O 線と比べて\nずれ δ を測り、検出した夜は全フレームを補正', 'L2'),
         ('出力', 'products/<night>/', 'object_frames.csv・comps.csv・spectra/\nnight_summary.json（処理時間も記録）', 'L1'),
     ]
     fig, ax = plt.subplots(figsize=(11.5, 8.4))
@@ -221,7 +221,7 @@ def fig_telluric_zero_point():
     ax.axvline(nb_med, color='#d62728', ls='--', lw=1.2, label=f'改善前の手順のずれ（中央値 {nb_med:.1f} km/s）')
     ax.set_xlim(-25, 10)
     night_axis(ax)
-    ax.set_xlabel('較正後の波長 − 大気の H₂O 線の波長 δ [km/s]')
+    ax.set_xlabel('比較光で決めた波長 − 大気の H₂O 線の波長 δ [km/s]\n（検出した夜は、この δ を引いて補正した）')
     ax.legend(bbox_to_anchor=(0.0, 1.02), loc='lower left', frameon=False)
     save(fig, 'fig_telluric_zero_point', d)
 

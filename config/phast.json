@@ -135,7 +135,7 @@
     "source": "比較光が無い夜の既定値。4 夜の比較光の FWHM の中央値（review_202612 図 11）"
   },
   "telluric": {
-    "_comment": "L2。夜の和（観測系）を大気の H2O 線と比べ、波長のゼロ点を確かめる",
+    "_comment": "L2。夜の和（観測系）を大気の H2O 線と比べて波長のゼロ点のずれ δ を測り、条件を満たす夜は補正する",
     "fit_range_A": [
       6495.0,
       6645.0
@@ -156,7 +156,10 @@
     ],
     "model_source": "ESO SkyCalc（Noll et al. 2012; Jones et al. 2013）、Paranal・エアマス 1・可降水量 10 mm。anaphast/data/ に PHAST の範囲だけ置く",
     "min_dchi2_detect": 25.0,
-    "min_dchi2_detect_comment": "大気線を入れたモデルが、入れないモデルより χ² でこれ以上良いときだけ「検出」としてゼロ点を採る"
+    "min_dchi2_detect_comment": "大気線を入れたモデルが、入れないモデルより χ² でこれ以上良いときだけ「検出」としてゼロ点を採る",
+    "apply": true,
+    "apply_max_err_kms": 2.0,
+    "apply_comment": "検出でき（Δχ² ≥ min_dchi2_detect）、δ の誤差がこの値 [km/s] 以下の夜だけ、夜の全フレームの波長を −δ だけ戻す"
   },
   "nights": {
     "20220903": {
