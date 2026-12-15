@@ -1,210 +1,243 @@
 """1 夜を処理する。出力は products/<夜>/ に CSV と JSON（図は tools/make_qa.py が作る）。
 
-  frames.csv       科学フレームごと: 時刻（露光中央）、使った比較光、波長解、重心補正、S/N、Hα の測定
-  comps.csv        比較光ごと: 線の中心・S/N・FWHM、波長解の係数と良し悪し
-  calib.json       使ったダーク・フラット
-  spectra/<科学フレーム>.csv   列, λ_obs, λ_bary, flux, err
-  stack_bary.csv   太陽系重心系の共通格子（0.06 Å）に載せて足したスペクトル
-  wave_median.json 夜の波長解の中央値（比較光の無い夜が借りる）
+  inventory.csv       夜の全 fits の台帳（種類・露光時間・CCD 温度・露光中央の時刻・ヘッダの誤り）
+  calib.json          使ったダーク・フラット（借りた夜・温度差・日数）と、使わなかった理由
+  comps.csv           比較光ごと: 線の中心・S/N・FWHM、波長解の係数、使える / 使えない とその理由
+  object_frames.csv   天体フレームごと: 時刻、波長の決め方、v_bc、S/N、Hα の EW と重心速度
+  spectra/<天体フレーム>.csv   列番号, λ_obs, λ_bary, flux, err（最適抽出）, flux_box, err_box
+  stack_bary.csv      太陽系重心系の共通格子に載せて足したスペクトル
+  stack_obs.csv       観測系の共通格子に載せて足したスペクトル（テルル線の確認用）
+  night_summary.json  分解能（M2）・テルル線によるゼロ点の確認（L2）・工程ごとの処理時間（L1）
+  telluric_chi2.csv / telluric_fit.csv   テルル線の当てはめの χ²(δ) と、規格化した夜の和とモデル
+  wave_median.json    夜の波長解の中央値（比較光が 1 枚も使えない夜が最後の手段として借りる）
 """
 import json
-import os
+import time
+from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
 
-from . import bary, calib, extract, io, wavecal
-
-C_KMS = wavecal.C_KMS
-
-
-def load_config(path):
-    """設定を読む。data_root・products_root が相対パスなら、このリポジトリの最上位からの相対とみなす。"""
-    with open(path) as f:
-        cfg = json.load(f)
-    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
-    for k in ('data_root', 'products_root'):
-        if not os.path.isabs(cfg[k]):
-            cfg[k] = os.path.normpath(os.path.join(root, cfg[k]))
-    return cfg
+from . import bary, calib, extract, fitsio, halpha, inventory, telluric, trace, wavecal
+from .config import C_KMS
 
 
-def _measure_comp(img, yc, cfg):
-    wc, lines = cfg['wavecal'], cfg['ne_lines']
-    prof, noise = wavecal.comp_profile(img, yc, wc['comp_extract_halfrows'])
-    meas, lag = wavecal.measure_lines(prof, noise, lines, wc)
-    sol = wavecal.solve(meas, wc)
-    return meas, lag, sol, noise
+class Timer:
+    """工程ごとの処理時間 [s] を足し上げる（L1）。"""
+
+    def __init__(self):
+        self.sec = {}
+
+    @contextmanager
+    def __call__(self, name):
+        t0 = time.perf_counter()
+        yield
+        self.sec[name] = self.sec.get(name, 0.0) + time.perf_counter() - t0
 
 
-def halpha(lam_bary, flux, err, ha):
-    """Hα の簡単な測定（確認用）。連続光を 2 つの窓の 1 次式で決め、±window で
-    ew_emission_A = ∫(F/Fc − 1) dλ（輝線なら正）と、F/Fc − 1 の重心の速度 v_centroid_kms を求める。"""
-    ok = np.isfinite(lam_bary) & np.isfinite(flux)
-    lam, f, e = lam_bary[ok], flux[ok], err[ok]
-    cm = np.zeros_like(lam, bool)
-    for a, b in ha['cont_A']:
-        cm |= (lam > a) & (lam < b)
-    if cm.sum() < 20:
-        return {}
-    c = np.polyfit(lam[cm], f[cm], 1)
-    fc = np.polyval(c, lam)
-    l0 = ha['lambda_A']
-    w = (lam > l0 - ha['window_A']) & (lam < l0 + ha['window_A'])
-    dl = np.gradient(lam)
-    r = f / fc - 1
-    ew = float(np.sum(r[w] * dl[w]))
-    ew_err = float(np.sqrt(np.sum((e[w] / fc[w] * dl[w]) ** 2)))
-    vc = float(np.sum(r[w] * (lam[w] - l0)) / np.sum(r[w]) / l0 * C_KMS) if np.sum(r[w]) > 0 else np.nan
-    cont = float(np.median(f[cm]))
-    noise = float(np.std(f[cm] - np.polyval(c, lam[cm])))
-    return dict(ha_cont_adu=cont, ha_cont_snr_pix=cont / noise if noise > 0 else np.nan,
-                ew_emission_A=ew, ew_emission_err_A=ew_err, v_centroid_kms=vc)
+def _write_json(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=1, default=str))
 
 
-def run_night(night, cfg, borrow=None, log=print):
-    """borrow: この夜に使える比較光が 1 枚も無いときに使う波長解 dict（wave_median.json の中身）。"""
-    ncfg = cfg['nights'][night]
-    ddir = os.path.join(cfg['data_root'], night)
-    odir = os.path.join(cfg['products_root'], night)
-    os.makedirs(os.path.join(odir, 'spectra'), exist_ok=True)
-    wc, ex = cfg['wavecal'], cfg['extract']
-    loc = bary.site_location(cfg['site'])
+class CompSet:
+    """夜の比較光。画像を 1 回だけ読み、行ごとの測定結果を覚えておく。"""
 
-    inv = io.inventory(ddir, ncfg['prefix'], cfg['time']['write_time_utc_offset_h'])
-    inv.drop(columns=['path']).to_csv(os.path.join(odir, 'inventory.csv'), index=False)
-    sci = inv[inv.kind == 'science'].sort_values('mjd_mid')
-    comps = inv[inv.kind == 'comp'].sort_values('mjd_mid')
-    log(f'[{night}] 科学 {len(sci)} 枚、比較光 {len(comps)} 枚')
+    def __init__(self, comps, flat, cfg):
+        self.inv = comps.reset_index(drop=True)
+        self.cfg = cfg
+        self.images = {r.file: self._reduce(r.path, flat) for r in self.inv.itertuples()}
+        self._cache = {}
 
-    # ---- 一次処理の材料
-    flat, finfo = calib.master_flat(inv)
-    exp = float(sci.exptime_s.iloc[0])
-    dark, dinfo = calib.choose_dark(inv, exp, float(sci.ccd_temp.mean()), ex.get('dark_max_dtemp'))
-    calinfo = dict(flat=finfo, dark_science=dinfo,
-                   note='ダーク・フラットは夜のフォルダにあるものだけを使う。温度の合わないダークは引かない')
-    json.dump(calinfo, open(os.path.join(odir, 'calib.json'), 'w'), ensure_ascii=False, indent=1, default=str)
+    @staticmethod
+    def _reduce(path, flat):
+        img = fitsio.read_image(path)       # ダークは引かない（線の測定ではゆっくりした背景を引くので不要）
+        return img / flat if flat is not None else img
 
-    def reduce(path, with_dark=True):
-        img, _ = io.read_image(path)
-        if with_dark and dark is not None:
-            img = img - dark
-        if flat is not None:
-            img = img / flat
-        return img
+    def measure(self, key, y_center):
+        """key は比較光のファイル名、または 'stack'（夜の全部の和）。"""
+        ck = (key, int(round(y_center)))
+        if ck not in self._cache:
+            wc = self.cfg.wavecal
+            img = self.stack if key == 'stack' else self.images[key]
+            prof, noise = wavecal.comp_profile(img, y_center, wc['profile_halfrows'], wc['bg_filter_cols'])
+            fits, lag = wavecal.measure_lines(prof, noise, self.cfg.ne_lines, wc)
+            self._cache[ck] = (fits, lag, wavecal.solve(fits, wc), noise)
+        return self._cache[ck]
 
-    # ---- 科学フレーム: 星の位置
-    frames = []
-    for r in sci.itertuples():
-        img = reduce(r.path)
-        coef, sig, tinfo = extract.fit_trace(img, ex)
-        frames.append(dict(r=r, img=img, coef=coef, sig=sig, tinfo=tinfo))
-    ycs = [np.polyval(f['coef'], 1240) for f in frames if f['coef'] is not None]
-    y_night = float(np.median(ycs)) if ycs else 1200.0
+    @property
+    def stack(self):
+        if not hasattr(self, '_stack'):
+            self._stack = np.nansum(np.stack(list(self.images.values())), axis=0)
+        return self._stack
 
-    # ---- 比較光（P2, P3）: 夜の星の行で測って良し悪しを決める
-    crow, csol = [], {}
-    cimg = {}
-    for r in comps.itertuples():
-        img = reduce(r.path, with_dark=False)   # 比較光は移動中央値で背景を引くのでダーク不要
-        cimg[r.file] = img
-        meas, lag, sol, noise = _measure_comp(img, y_night, cfg)
-        rec = dict(file=r.file, t_mid_utc=r.t_mid_utc, mjd_mid=r.mjd_mid, y_extract=y_night, lag_pix=lag,
-                   noise_adu=noise, ok=sol['ok'], method=sol['method'], reason=sol['reason'],
-                   n_lines=sol['n_lines'], rms_A=sol['rms_A'], sig_lambda_Ha_A=sol['sig_lambda_Ha_A'])
-        for m, res in zip(meas, sol['resid_A']):
-            t = f"{m['lambda_A']:.0f}"
-            rec.update({f'pix_{t}': m['pix'], f'pixerr_{t}': m['pixerr'], f'snr_{t}': m['snr'],
-                        f'fwhm_kms_{t}': 2.355 * m['sigma_pix'] * 0.0593 / m['lambda_A'] * C_KMS,
-                        f'resid_A_{t}': res})
-        if sol['coef'] is not None:
-            rec.update(c2=sol['coef'][0], c1=sol['coef'][1], c0=sol['coef'][2],
-                       lambda_Ha_pix=None)
-            csol[r.file] = sol
-        crow.append(rec)
-    cdf = pd.DataFrame(crow)
-    good = cdf[cdf.ok] if len(cdf) else cdf
-    log(f'[{night}] 比較光 使える {len(good)} / {len(cdf)} 枚')
-    cdf.to_csv(os.path.join(odir, 'comps.csv'), index=False)
-    if len(good):
-        med = dict(night=night, c2=float(good.c2.median()), c1=float(good.c1.median()), c0=float(good.c0.median()),
-                   n=len(good), x0=wc['x0'])
-        json.dump(med, open(os.path.join(odir, 'wave_median.json'), 'w'), indent=1)
+    def table(self, y_center):
+        rows = []
+        for r in self.inv.itertuples():
+            fits, lag, sol, noise = self.measure(r.file, y_center)
+            rec = dict(file=r.file, t_mid_utc=r.t_mid_utc, mjd_mid=r.mjd_mid, y_extract=y_center, lag_pix=lag,
+                       noise_adu=noise, ok=sol.ok, method=sol.method, reason=sol.reason, n_lines=sol.n_lines,
+                       rms_A=sol.rms_A)
+            disp = sol.coef[1] if sol.coef is not None else 0.0593
+            for lf, res in zip(fits, sol.resid_A):
+                t = f'{lf.lambda_A:.0f}'
+                rec.update({f'pix_{t}': lf.pix, f'pixerr_{t}': lf.pix_err, f'snr_{t}': lf.snr,
+                            f'fwhm_kms_{t}': wavecal.fwhm_kms(lf, disp), f'resid_A_{t}': res})
+            if sol.coef is not None:
+                rec.update(c2=sol.coef[0], c1=sol.coef[1], c0=sol.coef[2])
+            rows.append(rec)
+        return pd.DataFrame(rows)
 
-    # ---- 科学フレームごと（P3 の補い・P4・P5）
-    g = cfg['grid']
-    grid = np.arange(g['lambda_min'], g['lambda_max'] + 1e-9, g['step_native'])
-    stack_f, stack_v = np.zeros_like(grid), np.zeros_like(grid)
-    rows = []
-    for f in frames:
-        r = f['r']
-        rec = dict(file=r.file, t_mid_utc=r.t_mid_utc, mjd_mid=r.mjd_mid, exptime_s=r.exptime_s,
-                   ccd_temp=r.ccd_temp, jd_header_minus_true_h=r.jd_header_minus_true_h)
-        if f['coef'] is None:
-            rec.update(status='星が見つからない'); rows.append(rec); continue
-        yc = float(np.polyval(f['coef'], 1240))
-        flux, err, xinfo = extract.extract(f['img'], f['coef'], f['sig'], ex)
-        rec.update(y_trace=yc, sigma_trace_pix=f['sig'], fwhm_trace_pix=2.355 * f['sig'], **xinfo)
-        # 前後の使える比較光（時刻の差が max_comp_gap_h 以内）を、この星の行で測り直して内挿
-        before = good[good.mjd_mid <= r.mjd_mid].tail(1)
-        after = good[good.mjd_mid > r.mjd_mid].head(1)
-        gap = wc['max_comp_gap_h'] / 24
-        pair = []
-        for side in (before, after):
-            if len(side) and abs(side.mjd_mid.iloc[0] - r.mjd_mid) <= gap:
-                fn = side.file.iloc[0]
-                _, _, sol, _ = _measure_comp(cimg[fn], yc, cfg)
-                if sol['ok']:
-                    pair.append((fn, float(side.mjd_mid.iloc[0]), sol))
-        if pair:
-            if len(pair) == 2:
-                coef = wavecal.interp_coef(pair[0][2]['coef'], pair[0][1], pair[1][2]['coef'], pair[1][1], r.mjd_mid)
-                src = 'interp'
-            else:
-                coef = np.array(pair[0][2]['coef']); src = 'nearest'
-            rec.update(wave_source=src, comp_files=' '.join(p[0] for p in pair),
-                       comp_dt_min=' '.join(f'{(p[1] - r.mjd_mid) * 1440:.1f}' for p in pair),
-                       wave_rms_A=float(np.mean([p[2]['rms_A'] for p in pair])),
-                       wave_method=' '.join(p[2]['method'] for p in pair))
-        elif len(cimg):
-            # 1 枚では線が弱すぎる夜: その夜の比較光を全部足して測る（夜ごとに数十 pix ずれるので、別の夜の解より良い）
-            stack = np.nansum([cimg[k] for k in cimg], axis=0)
-            _, _, sol, _ = _measure_comp(stack, yc, cfg)
-            if sol['ok']:
-                coef = np.array(sol['coef']); src = 'night_comp_stack'
-                rec.update(wave_source=src, comp_files=' '.join(cimg), wave_rms_A=sol['rms_A'],
-                           wave_method=sol['method'] + f'（{len(cimg)} 枚を足した比較光）')
-            elif borrow is not None:
-                coef = np.array([borrow['c2'], borrow['c1'], borrow['c0']]); src = f"borrowed:{borrow['night']}"
-                rec.update(wave_source=src, comp_files='', wave_method='夜の中央値を借用（夜ごとのずれは補えない）')
-            else:
-                rec.update(status='使える比較光なし'); rows.append(rec); continue
-        elif borrow is not None:
-            coef = np.array([borrow['c2'], borrow['c1'], borrow['c0']]); src = f"borrowed:{borrow['night']}"
-            rec.update(wave_source=src, comp_files='', wave_method='夜の中央値を借用')
-        else:
-            rec.update(status='使える比較光なし'); rows.append(rec); continue
-        lam = wavecal.wavelength(coef, wc['x0'], len(flux))
-        # P4・P5: 露光中央の時刻で重心補正
-        co = bary.parse_radec(r.ra_header, r.dec_header)
-        vbc = bary.v_bc_kms(co, r.t_mid_utc, loc)
+
+def wavelength_for_frame(comps, good, mjd, y_center, cfg, borrow):
+    """天体フレーム 1 枚の波長解の係数と、決め方の記録。
+    1) 前後 max_comp_gap_h 以内の使える比較光を、この星の行で測り直して時刻で内挿（片側だけならその 1 枚）
+    2) 無ければ、夜の比較光を全部足して測る
+    3) それも駄目なら、日付の近い夜の波長解の中央値を借りる（夜ごとに数十 pix ずれるので最後の手段）"""
+    gap = cfg.wavecal['max_comp_gap_h'] / 24
+    pair = []
+    for side in (good[good.mjd_mid <= mjd].tail(1), good[good.mjd_mid > mjd].head(1)):
+        if len(side) and abs(side.mjd_mid.iloc[0] - mjd) <= gap:
+            sol = comps.measure(side.file.iloc[0], y_center)[2]
+            if sol.ok:
+                pair.append((side.file.iloc[0], float(side.mjd_mid.iloc[0]), sol))
+    if len(pair) == 2:
+        (fa, ta, sa), (fb, tb, sb) = pair
+        return wavecal.interpolate(sa.coef, ta, sb.coef, tb, mjd), dict(
+            wave_source='interp', comp_files=f'{fa} {fb}',
+            comp_dt_min=f'{(ta - mjd) * 1440:.1f} {(tb - mjd) * 1440:.1f}',
+            wave_rms_A=(sa.rms_A + sb.rms_A) / 2, wave_method=f'{sa.method} {sb.method}')
+    if pair:
+        f, t, s = pair[0]
+        return np.asarray(s.coef), dict(wave_source='nearest', comp_files=f, comp_dt_min=f'{(t - mjd) * 1440:.1f}',
+                                        wave_rms_A=s.rms_A, wave_method=s.method)
+    if len(comps.inv):
+        s = comps.measure('stack', y_center)[2]
+        if s.ok:
+            return np.asarray(s.coef), dict(wave_source='night_comp_stack', comp_files=' '.join(comps.inv.file),
+                                            wave_rms_A=s.rms_A, wave_method=f'{s.method}（{len(comps.inv)} 枚の和）')
+    if borrow is not None:
+        return np.array([borrow['c2'], borrow['c1'], borrow['c0']]), dict(
+            wave_source=f"borrowed:{borrow['night']}", wave_method='別の夜の中央値（夜ごとのずれは補えない）')
+    return None, dict(status='使える比較光なし')
+
+
+def run_night(night, cfg, lib, borrow=None, log=print):
+    ncfg = cfg.nights[night]
+    out = cfg.products_root / night
+    (out / 'spectra').mkdir(parents=True, exist_ok=True)
+    timer = Timer()
+
+    with timer('台帳'):
+        inv = inventory.build(cfg.data_root / night, ncfg['prefix'], cfg)
+        inv.drop(columns='path').to_csv(out / 'inventory.csv', index=False)
+    objs = inv[inv.kind == 'object']
+    log(f'[{night}] 天体フレーム {len(objs)} 枚、比較光 {(inv.kind == "comp").sum()} 枚')
+
+    with timer('ダーク・フラット'):
+        t_obs = pd.to_datetime(objs.t_end_utc).iloc[0]
+        maxdt = cfg.calib['dark_max_dtemp']
+        dark, dark_info = calib.choose_dark(lib, float(objs.exptime_s.iloc[0]), float(objs.ccd_temp.mean()), t_obs, maxdt)
+        flat, flat_info = calib.master_flat(lib, t_obs, cfg.calib['flat'], maxdt)
+        _write_json(out / 'calib.json', dict(dark_object=dark_info, flat=flat_info))
+
+    with timer('星の位置'):
+        frames = []
+        for r in objs.itertuples():
+            img = fitsio.read_image(r.path)
+            if dark is not None:
+                img = img - dark
+            if flat is not None:
+                img = img / flat
+            tr, why = trace.find(img, cfg.trace)
+            frames.append((r, img, tr, why))
+        ys = [tr.y(cfg.wavecal['x0']) for _, _, tr, _ in frames if tr is not None]
+        y_night = float(np.median(ys)) if ys else float(np.mean(cfg.trace['search_rows']))
+
+    with timer('比較光'):
+        comps = CompSet(inv[inv.kind == 'comp'], flat, cfg)
+        ctab = comps.table(y_night)
+        ctab.to_csv(out / 'comps.csv', index=False)
+        good = ctab[ctab.ok] if len(ctab) else ctab
+        log(f'[{night}] 比較光 使える {len(good)} / {len(ctab)} 枚')
+        if len(good):
+            _write_json(out / 'wave_median.json', dict(night=night, n=len(good), x0=cfg.wavecal['x0'],
+                                                       c2=good.c2.median(), c1=good.c1.median(), c0=good.c0.median()))
+
+    loc = bary.site_location(cfg.site)
+    x = np.arange(int(objs.nx.iloc[0]))
+    rows, spectra = [], []
+    for r, img, tr, why in frames:
+        rec = dict(file=r.file, t_mid_utc=r.t_mid_utc, mjd_mid=r.mjd_mid, exptime_s=r.exptime_s, ccd_temp=r.ccd_temp,
+                   jd_header_minus_true_h=r.jd_header_minus_true_h, object_header=r.object_header,
+                   object_header_ok=r.object_header_ok)
+        if tr is None:
+            rows.append(dict(rec, status='星が見つからない', reason=why))
+            continue
+        y_c = tr.y(cfg.wavecal['x0'])
+        rec.update(y_trace=y_c, fwhm_trace_pix=tr.fwhm, n_trace_blocks=tr.n_blocks)
+        with timer('波長'):
+            coef, winfo = wavelength_for_frame(comps, good, r.mjd_mid, y_c, cfg, borrow)
+        rec.update(winfo)
+        if coef is None:
+            rows.append(rec)
+            continue
+        with timer('1 次元化'):
+            sp = extract.extract(img, tr, cfg.extract, cfg.detector['gain_e_per_adu'])
+        rec.update(sp.info)
+        lam = np.polyval(coef, x - cfg.wavecal['x0'])
+        with timer('重心補正'):
+            co = bary.parse_radec(r.ra_header, r.dec_header)
+            vbc = bary.v_bc_kms(co, r.t_mid_utc, loc)
         lam_b = lam * (1 + vbc / C_KMS)
-        rec.update(v_bc_kms=vbc, ra_deg=co.ra.deg, dec_deg=co.dec.deg,
-                   lambda_obs_min=lam.min(), lambda_obs_max=lam.max(), status='ok')
-        snr = np.median(flux[300:2400]) / (1.4826 * np.median(np.abs(np.diff(flux[300:2400]))) / np.sqrt(2))
-        rec['snr_pix'] = float(snr)
-        rec.update(halpha(lam_b, flux, err, cfg['halpha']))
-        pd.DataFrame(dict(pix=np.arange(len(flux)), lambda_obs_A=lam, lambda_bary_A=lam_b, flux_adu=flux,
-                          err_adu=err)).to_csv(os.path.join(odir, 'spectra', r.file.rsplit('.', 1)[0] + '.csv'),
-                                               index=False, float_format='%.5f')
-        fi = np.interp(grid, lam_b, flux, left=np.nan, right=np.nan)
-        ei = np.interp(grid, lam_b, err, left=np.nan, right=np.nan)
-        ok = np.isfinite(fi)
-        stack_f[ok] += fi[ok]; stack_v[ok] += ei[ok] ** 2
+        core = slice(*cfg.extract['snr_cols'])
+        rec.update(status='ok', v_bc_kms=vbc, ra_deg=co.ra.deg, dec_deg=co.dec.deg,
+                   snr_pix=float(np.nanmedian(sp.flux[core] / sp.err[core])),
+                   snr_pix_box=float(np.nanmedian(sp.flux_box[core] / sp.err_box[core])),
+                   **halpha.measure(lam_b, sp.flux, sp.err, cfg.halpha))
+        pd.DataFrame(dict(pix=x, lambda_obs_A=lam, lambda_bary_A=lam_b, flux_adu=sp.flux, err_adu=sp.err,
+                          flux_box_adu=sp.flux_box, err_box_adu=sp.err_box)).to_csv(
+            out / 'spectra' / f'{r.file.rsplit(".", 1)[0]}.csv', index=False, float_format='%.5f')
+        spectra.append((lam, lam_b, sp))
         rows.append(rec)
-    fdf = pd.DataFrame(rows)
-    fdf.to_csv(os.path.join(odir, 'frames.csv'), index=False)
-    pd.DataFrame(dict(lambda_bary_A=grid, flux_adu=stack_f, err_adu=np.sqrt(stack_v))).to_csv(
-        os.path.join(odir, 'stack_bary.csv'), index=False, float_format='%.5f')
-    log(f'[{night}] 科学フレーム ok {int((fdf.get("status") == "ok").sum())} / {len(fdf)} 枚')
-    return fdf, cdf
+    ftab = pd.DataFrame(rows)
+    ftab.to_csv(out / 'object_frames.csv', index=False)
+
+    # 夜の足し合わせ（重心系・観測系）
+    g = cfg.grid
+    grid = np.arange(g['lambda_min'], g['lambda_max'] + 1e-9, g['step_A'])
+    stacks = {}
+    for name, idx in (('bary', 1), ('obs', 0)):
+        f = np.zeros_like(grid); v = np.zeros_like(grid); n = np.zeros_like(grid)
+        for s in spectra:
+            fi = np.interp(grid, s[idx], s[2].flux, left=np.nan, right=np.nan)
+            ei = np.interp(grid, s[idx], s[2].err, left=np.nan, right=np.nan)
+            ok = np.isfinite(fi) & np.isfinite(ei)
+            f[ok] += fi[ok]; v[ok] += ei[ok] ** 2; n[ok] += 1
+        stacks[name] = pd.DataFrame({f'lambda_{name}_A': grid, 'flux_adu': f, 'err_adu': np.sqrt(v), 'n_frames': n})
+        stacks[name].to_csv(out / f'stack_{name}.csv', index=False, float_format='%.5f')
+
+    # 分解能（M2）: 使える比較光の強い 3 本の FWHM の中央値
+    fw = good[[c for c in good.columns if c.startswith('fwhm_kms_') and c[-4:] in ('6507', '6533', '6599')]] \
+        if len(good) else pd.DataFrame()
+    fwhm = float(np.nanmedian(fw.values)) if fw.size else float(cfg.resolution['fallback_fwhm_kms'])
+    summary = dict(night=night, object=ncfg['object'], n_object=len(objs), n_object_ok=len(spectra),
+                   n_comp=len(ctab), n_comp_ok=len(good),
+                   resolution=dict(fwhm_kms=fwhm, R=C_KMS / fwhm, n_lines=int(np.isfinite(fw.values).sum()) if fw.size else 0,
+                                   source='この夜の使える比較光の Ne 3 本の FWHM の中央値' if fw.size else '既定値（比較光なし）'))
+
+    # テルル線によるゼロ点の確認（L2）。検出できたか（Δχ²）を記録し、検出したときだけ δ を採る
+    st = stacks['obs']
+    tcfg = cfg.telluric
+    summary['telluric'] = dict(stack_snr_per_pix=float(np.nanmedian((st.flux_adu / st.err_adu)[st.n_frames > 0])))
+    if spectra:
+        with timer('テルル線'):
+            res, curve, fit_tab = telluric.check_zero_point(st.lambda_obs_A.values, st.flux_adu.values, st.err_adu.values,
+                                                  fwhm, tcfg, cfg.halpha['lambda_A'])
+        res['detected'] = bool(res['dchi2_detect'] >= tcfg['min_dchi2_detect'] and not res['at_grid_edge'])
+        summary['telluric'].update(res)
+        curve.to_csv(out / 'telluric_chi2.csv', index=False)
+        fit_tab[fit_tab.used].drop(columns='used').to_csv(out / 'telluric_fit.csv', index=False, float_format='%.5f')
+    summary['timing_s'] = {k: round(v, 3) for k, v in timer.sec.items()}
+    _write_json(out / 'night_summary.json', summary)
+    log(f'[{night}] 天体フレーム ok {len(spectra)} / {len(objs)} 枚、{sum(timer.sec.values()):.1f} s')
+    return ftab, ctab, summary

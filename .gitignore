@@ -3,5 +3,5 @@ __pycache__/
 .DS_Store
 *.fits
 *.fit
-products/
-data/
+/products/
+/data/

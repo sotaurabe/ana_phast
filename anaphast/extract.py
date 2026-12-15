@@ -1,84 +1,81 @@
-"""星のスペクトルの 1 次元化。ノートブック onedim と同じ幅（星 ±3σ、空 ±5〜8σ）を numpy で書き直したもの。"""
+"""星のスペクトルを 1 次元にする（M5）。
+
+空      : 星の中心から sky_nsig_in〜sky_nsig_out σ の行の、列ごとの中央値。
+宇宙線  : 空間 3 × 波長 7 画素の移動中央値から cosmic_clip_nsig σ 以上明るい画素を外す。
+最適抽出: Horne (1986) の重み付き和。星の空間方向の形 P（列方向にならした実測の形）と画素ごとの分散 V で
+          f = Σ P D / V ÷ Σ P² / V。S/N の低いフレームで、単純な和（ボックス）より雑音が小さくなる。
+分散 V  : 空の領域の実測のばらつき（読み出し雑音・暗電流・空の光子雑音を全部含む）＋ 星の光子雑音（信号 / ゲイン）。
+          ボックスの和も同じ V で誤差を出す。空の中央値の誤差（全部の行に共通に効く）も足す。
+"""
+from dataclasses import dataclass
+
 import numpy as np
-from scipy.ndimage import median_filter
-from scipy.optimize import curve_fit
-from scipy.stats import trim_mean
+from scipy.ndimage import median_filter, uniform_filter1d
+
+MEDIAN_ERR = 1.2533          # 正規分布の中央値の誤差は平均の誤差の √(π/2) 倍
 
 
-def gauss(x, a, mu, s, c):
-    return a * np.exp(-0.5 * ((x - mu) / s) ** 2) + c
+@dataclass
+class Spectrum1D:
+    flux: np.ndarray          # 最適抽出 [ADU]
+    err: np.ndarray
+    flux_box: np.ndarray      # ボックスの和 [ADU]（比較用）
+    err_box: np.ndarray
+    info: dict
 
 
-def fit_trace(img, cfg):
-    """空間方向の星の位置 yc(x) と幅 σ を求める。
-    列を 200 列ずつまとめた中央値プロファイルにガウスを当て、中心を列の 1 次式で結ぶ。
-    戻り値: (coef[傾き, 切片], σ[pix], info)。星が見つからなければ coef=None。"""
-    r0, r1 = cfg['trace_search_rows']
-    w = cfg['trace_block_cols']
-    # まず列 800〜2000 をまとめた中央値プロファイルで星の行を決める（暗い星でも安定）
-    # 中央値は整数に量子化されて暗い星で山が消えるので、上下 10 % を切った平均を使う
-    prof_all = trim_mean(np.nan_to_num(img[:, 800:2000]), 0.1, axis=1)
-    seg = prof_all[r0:r1] - median_filter(prof_all[r0:r1], size=151, mode='nearest')
-    base = 0.0
-    # 雑音は隣り合う行の差から（空のゆるい傾きの影響を受けない）
-    noise_all = 1.4826 * np.nanmedian(np.abs(np.diff(seg))) / np.sqrt(2)
-    yall = r0 + int(np.nanargmax(seg - base))
-    yy = np.arange(yall - 40, yall + 41)
-    try:
-        p, _ = curve_fit(gauss, yy, prof_all[yy], p0=[seg[yall - r0], yall, 6, np.median(prof_all[yy])], maxfev=4000)
-    except Exception:
-        return None, np.nan, dict(n_blocks=0, reason='全体プロファイルのガウスが当たらない')
-    if not (1.5 < abs(p[2]) < 30 and p[0] > 5 * noise_all and abs(p[1] - yall) < 15):
-        return None, np.nan, dict(n_blocks=0, reason=f'星の山が弱い（高さ {p[0]:.1f}、雑音 {noise_all:.1f}）')
-    ystar = p[1]
-    hw = int(max(40, 5 * abs(p[2])))      # 星の像が広い夜（IM Peg 2023-07-24 は σ ≈ 15 行）にも合わせる
-    xs, ys, ss = [], [], []
-    for xc in range(500, 2300, w):
-        prof = trim_mean(np.nan_to_num(img[:, xc - w // 2:xc + w // 2]), 0.1, axis=1)
-        lo, hi = int(ystar - hw), int(ystar + hw + 1)
-        yy = np.arange(lo, hi)
-        b = np.nanmedian(prof[lo:hi])
-        try:
-            q, _ = curve_fit(gauss, yy, prof[lo:hi], p0=[prof[int(ystar)] - b, ystar, abs(p[2]), b], maxfev=4000)
-        except Exception:
-            continue
-        if 1.5 < abs(q[2]) < 40 and q[0] > 0 and abs(q[1] - ystar) < 20:
-            xs.append(xc); ys.append(q[1]); ss.append(abs(q[2]))
-    if len(xs) < 3:
-        return None, np.nan, dict(n_blocks=len(xs))
-    xs, ys = np.array(xs), np.array(ys)
-    coef = np.polyfit(xs, ys, 1)
-    res = ys - np.polyval(coef, xs)
-    ok = np.abs(res) < 3 * max(1.4826 * np.median(np.abs(res)), 0.5)
-    if ok.sum() >= 3:
-        coef = np.polyfit(xs[ok], ys[ok], 1)
-    return coef, float(np.median(np.array(ss)[ok] if ok.sum() >= 3 else ss)), dict(n_blocks=int(ok.sum()))
-
-
-def extract(img, coef, sig, cfg):
-    """列ごとに 星 − 空 を求める。宇宙線は空間 3 × 波長 7 の中央値から大きく外れた画素を置き換える。
-    戻り値: flux[ADU], err[ADU]（空の領域のばらつきから見積もった、背景で決まる誤差）, n_src, n_sky"""
+def extract(img, trace, ecfg, gain):
     ny, nx = img.shape
     x = np.arange(nx)
-    yc = np.polyval(coef, x)
-    half = int(np.ceil(cfg['sky_nsig_out'] * sig)) + 2
+    yc = trace.y(x)
+    sig = trace.sigma
+    half = int(np.ceil(ecfg['sky_nsig_out'] * sig)) + 2
     yref = int(round(np.median(yc)))
     lo, hi = max(yref - half - 3, 0), min(yref + half + 4, ny)
-    cut = img[lo:hi].copy()
-    dy = (np.arange(lo, hi)[:, None] - yc[None, :])
-    src = np.abs(dy) <= cfg['src_nsig'] * sig
-    sky = (np.abs(dy) >= cfg['sky_nsig_in'] * sig) & (np.abs(dy) <= cfg['sky_nsig_out'] * sig)
-    # 宇宙線・ホットピクセル（正の外れ値）を中央値で置き換える
-    mf = median_filter(np.nan_to_num(cut), size=(3, 7), mode='nearest')
-    skyvals = (cut - mf)[sky]
-    s_pix = 1.4826 * np.nanmedian(np.abs(skyvals - np.nanmedian(skyvals)))
-    bad = (cut - mf) > cfg['cosmic_clip_nsig'] * s_pix + 0.3 * np.abs(mf)
-    cut[bad | ~np.isfinite(cut)] = mf[bad | ~np.isfinite(cut)]
+    cut = img[lo:hi].astype(np.float64)
+    dy = np.abs(np.arange(lo, hi)[:, None] - yc[None, :]) / sig
+    src = dy <= ecfg['src_nsig']
+    sky = (dy >= ecfg['sky_nsig_in']) & (dy <= ecfg['sky_nsig_out'])
+
+    # 宇宙線・ホットピクセル
+    smooth = median_filter(np.nan_to_num(cut), size=(3, 7), mode='nearest')
+    resid_sky = np.where(sky, cut - smooth, np.nan)
+    s_pix = 1.4826 * np.nanmedian(np.abs(resid_sky - np.nanmedian(resid_sky)))
+    bad = ~np.isfinite(cut) | ((cut - smooth) > ecfg['cosmic_clip_nsig'] * s_pix + 0.3 * np.abs(smooth))
+
+    # 空を引く
+    sky_vals = np.where(sky & ~bad, cut, np.nan)
+    sky_level = np.nanmedian(sky_vals, axis=0)
+    n_sky = np.sum(sky & ~bad, axis=0)
+    data = cut - sky_level
+
+    # 画素ごとの分散: 空の実測のばらつき（列のまとまりごと）＋ 星の光子雑音
+    sky_var = uniform_filter1d(np.nan_to_num(np.nanvar(np.where(sky & ~bad, data, np.nan), axis=0)), ecfg['var_smooth_cols'])
+    sky_var = np.maximum(sky_var, 1e-6)
+    sky_med_var = (MEDIAN_ERR ** 2) * sky_var / np.maximum(n_sky, 1)
+
+    # 星の形 P: 列方向にならした D を、列ごとに和 1 に規格化（星の領域の外と負の値は 0）
+    w = np.where(src & ~bad, data, 0.0)
+    prof = uniform_filter1d(w, ecfg['profile_smooth_cols'], axis=1)
+    prof = np.where(src, np.clip(prof, 0, None), 0.0)
+    prof /= np.maximum(prof.sum(axis=0), 1e-12)
+
+    mask = src & ~bad
+    # ボックスの和。外した画素の分は星の形で補う（形の和は 1 なので、残った画素の形の和で割る）
+    flux_box = np.where(mask, data, 0).sum(axis=0) / np.maximum(np.where(mask, prof, 0).sum(axis=0), 0.5)
+    f = flux_box.copy()
+    for _ in range(2):                                                         # 分散の星の項と外れ値を 2 回更新
+        var = sky_var + np.clip(prof * f, 0, None) / gain
+        mask &= (data - prof * f) ** 2 < ecfg['optimal_clip_nsig'] ** 2 * var
+        a = np.where(mask, prof ** 2 / var, 0).sum(axis=0)
+        f = np.where(mask, prof * data / var, 0).sum(axis=0) / np.maximum(a, 1e-12)
+    var = sky_var + np.clip(prof * f, 0, None) / gain
+    a = np.where(mask, prof ** 2 / var, 0).sum(axis=0)
+    wsum = np.where(mask, prof / var, 0).sum(axis=0) / np.maximum(a, 1e-12)  # 空の誤差に掛かる係数 Σw
+    err = np.sqrt(1 / np.maximum(a, 1e-12) + sky_med_var * wsum ** 2)
     n_src = src.sum(axis=0)
-    n_sky = sky.sum(axis=0)
-    skyc = np.array([np.median(cut[sky[:, i], i]) if n_sky[i] else np.nan for i in range(nx)])
-    flux = np.where(src, cut, 0).sum(axis=0) - skyc * n_src
-    # 背景で決まる誤差: 星の n_src 画素の雑音 + 空の中央値の誤差（中央値は平均の 1.25 倍の誤差）
-    err = s_pix * np.sqrt(n_src + n_src ** 2 * 1.57 / np.maximum(n_sky, 1))
-    return flux, err, dict(sigma_pix_noise=float(s_pix), n_src_med=int(np.median(n_src)),
-                           n_sky_med=int(np.median(n_sky)), n_cosmic=int(bad.sum()), y_center=float(np.median(yc)))
+    err_box = np.sqrt(np.where(src, var, 0).sum(axis=0) + sky_med_var * n_src ** 2)
+
+    info = dict(sigma_sky_pix_adu=float(s_pix), n_src_med=int(np.median(n_src)), n_sky_med=int(np.median(n_sky)),
+                n_cosmic=int((bad & (src | sky)).sum()), y_center=float(np.median(yc)))
+    return Spectrum1D(flux=f, err=err, flux_box=flux_box, err_box=err_box, info=info)
